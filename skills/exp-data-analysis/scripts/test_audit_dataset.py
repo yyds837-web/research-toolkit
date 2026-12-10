@@ -93,6 +93,7 @@ class TestAuditDataset(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
