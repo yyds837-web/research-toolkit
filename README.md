@@ -1,5 +1,6 @@
 # Research Toolkit（Antigravity 科研效率插件套件）
 
+[![Unit Tests](https://github.com/yyds837-web/research-toolkit/actions/workflows/test.yml/badge.svg)](https://github.com/yyds837-web/research-toolkit/actions/workflows/test.yml)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB)](https://www.python.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Runtime-Zero%203rd--Party%20Deps-10B981)](#特点)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B)](LICENSE)
