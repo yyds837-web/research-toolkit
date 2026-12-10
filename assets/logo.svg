@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <!-- 外框圆角容器（保留约 10% 透明安全边距，兼顾浅色与深色主题） -->
+  <rect x="14" y="14" width="100" height="100" rx="22" fill="#1D4ED8" stroke="#60A5FA" stroke-width="3"/>
+  <!-- 科研网格与折线曲线 -->
+  <path d="M30 82H98" stroke="#93C5FD" stroke-width="2.5" stroke-linecap="round" opacity="0.65"/>
+  <path d="M30 62H98" stroke="#93C5FD" stroke-width="2" stroke-dasharray="4 4" stroke-linecap="round" opacity="0.45"/>
+  <path d="M32 76L49 58L66 66L86 40L96 46" stroke="#34D399" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- 关键数据节点 -->
+  <circle cx="49" cy="58" r="4.5" fill="#FFFFFF" stroke="#059669" stroke-width="2.5"/>
+  <circle cx="66" cy="66" r="4.5" fill="#FFFFFF" stroke="#059669" stroke-width="2.5"/>
+  <circle cx="86" cy="40" r="5.5" fill="#FBBF24" stroke="#FFFFFF" stroke-width="2.5"/>
+  <!-- 底部文献笔记条纹图标 -->
+  <rect x="30" y="90" width="38" height="7" rx="3.5" fill="#FFFFFF" opacity="0.92"/>
+  <rect x="74" y="90" width="24" height="7" rx="3.5" fill="#93C5FD" opacity="0.9"/>
+</svg>

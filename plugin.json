@@ -1,0 +1,12 @@
+{
+  "name": "research-toolkit",
+  "displayName": "Research Toolkit",
+  "version": "1.0.0",
+  "description": "科研数据只读体检与 300 DPI 中文出图、单篇论文溯源精读笔记构建、以及 Antigravity 工作区健康巡检与 Git 规范提交的一体化插件套件（配套零第三方依赖 Python 3.12 脚本与单元测试）。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "只读体检这份实验 CSV 数据，排查缺失值、截尾符号与疑似小数点误录",
+    "根据这篇论文或溯源 JSON 构建标准化中文精读笔记并刷新 papers/notes/INDEX.md",
+    "全面巡检当前工作区结构、插件与技能规范、记忆文件及 Git 变更并给出提交建议"
+  ]
+}
