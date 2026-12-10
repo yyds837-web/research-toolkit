@@ -25,7 +25,7 @@
 
 ```text
 research-toolkit/
-├── plugin.json                                # 插件清单（name / displayName / version / logo / suggestedPrompts）
+├── plugin.json                                # 插件清单（name / displayName / version / repository / logo / suggestedPrompts）
 ├── README.md                                  # 插件说明文档
 ├── LICENSE                                    # MIT 开源许可
 ├── assets/
@@ -56,7 +56,7 @@ research-toolkit/
 将本仓库克隆或放置于项目根目录下的 `.agents/plugins/research-toolkit/`：
 
 ```powershell
-git clone <your-repo-url> .agents/plugins/research-toolkit
+git clone https://github.com/yyds837-web/research-toolkit.git .agents/plugins/research-toolkit
 ```
 
 打开 Antigravity 工作区后会自动发现并启用该插件；可在 **Customizations（自定义）** 页面一键启用或禁用整个插件套件。
@@ -66,7 +66,7 @@ git clone <your-repo-url> .agents/plugins/research-toolkit
 将本仓库克隆至 `~/.gemini/config/plugins/research-toolkit/`：
 
 ```powershell
-git clone <your-repo-url> "$HOME/.gemini/config/plugins/research-toolkit"
+git clone https://github.com/yyds837-web/research-toolkit.git "$HOME/.gemini/config/plugins/research-toolkit"
 ```
 
 ## 常用命令行示例

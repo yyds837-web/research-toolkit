@@ -24,6 +24,10 @@ class TestResearchToolkitBundle(unittest.TestCase):
 
         manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
         self.assertEqual(manifest.get("name"), "research-toolkit")
+        self.assertEqual(
+            manifest.get("repository"),
+            "https://github.com/yyds837-web/research-toolkit",
+        )
         self.assertTrue(manifest.get("description", "").strip())
 
         unknown = set(manifest.keys()) - check_workspace.ALLOWED_PLUGIN_FIELDS

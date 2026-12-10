@@ -2,6 +2,7 @@
   "name": "research-toolkit",
   "displayName": "Research Toolkit",
   "version": "1.0.0",
+  "repository": "https://github.com/yyds837-web/research-toolkit",
   "description": "科研数据只读体检与 300 DPI 中文出图、单篇论文溯源精读笔记构建、以及 Antigravity 工作区健康巡检与 Git 规范提交的一体化插件套件（配套零第三方依赖 Python 3.12 脚本与单元测试）。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
