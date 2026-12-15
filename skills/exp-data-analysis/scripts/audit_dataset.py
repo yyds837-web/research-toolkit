@@ -23,8 +23,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# 常见截尾符号表达式（如 >400、>=400、<5.2、≤10）
-CENSORED_PATTERN = re.compile(r"^\s*(>=|<=|>|<|≥|≤)\s*[+-]?\d+(?:\.\d+)?\s*$")
+# 常见截尾符号表达式（如 >400、>=2.5E+4、<1e-3、<.05、≤10）
+CENSORED_PATTERN = re.compile(
+    r"^\s*(>=|<=|>|<|≥|≤)\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*$"
+)
 
 
 def _try_parse_float(raw: str) -> float | None:
@@ -49,57 +51,106 @@ def audit_csv(
     """只读审计单个 CSV 实验数据文件，返回结构化体检报告。"""
     if not csv_path.exists():
         raise FileNotFoundError(f"未找到数据文件: {csv_path}")
-    if ratio_threshold <= 1.0:
-        raise ValueError("ratio_threshold 必须大于 1.0")
+    if not csv_path.is_file():
+        raise ValueError(f"指定路径不是有效的 CSV 文件: {csv_path}")
+    if not math.isfinite(ratio_threshold) or ratio_threshold <= 1.0:
+        raise ValueError("ratio_threshold 必须为大于 1.0 的有限数值")
 
     with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
-        if not reader.fieldnames:
+        reader = csv.reader(f)
+        raw_header = next(reader, None)
+        if raw_header is None or not any(cell.strip() for cell in raw_header):
             raise ValueError(f"CSV 缺少表头或内容为空: {csv_path}")
-        columns = [col for col in reader.fieldnames if col is not None]
-        rows = list(reader)
+        raw_rows = list(reader)
 
-    total_rows = len(rows)
+    expected_cols = len(raw_header)
+    raw_counts: dict[str, int] = {}
+    used_names: set[str] = set()
+    columns: list[str] = []
+    duplicate_headers: list[dict[str, Any]] = []
+    for idx, raw_name in enumerate(raw_header):
+        base = raw_name
+        raw_counts[base] = raw_counts.get(base, 0) + 1
+        if raw_counts[base] == 1 and base not in used_names:
+            display_name = base
+        else:
+            suffix = raw_counts[base]
+            display_name = f"{base}#{suffix}"
+            while display_name in used_names:
+                suffix += 1
+                display_name = f"{base}#{suffix}"
+            duplicate_headers.append(
+                {
+                    "column_index": idx + 1,
+                    "original_name": base,
+                    "assigned_name": display_name,
+                }
+            )
+        used_names.add(display_name)
+        columns.append(display_name)
+
+    # 显式指定 --id-column 时必须存在，禁止静默回退
+    if id_column is not None:
+        if id_column not in columns:
+            raise ValueError(f"指定的标识列 `{id_column}` 不存在，可用列：{', '.join(columns)}")
+        resolved_id_col = id_column
+    else:
+        resolved_id_col = columns[0]
+    resolved_id_idx = columns.index(resolved_id_col)
+
+    blank_rows_skipped = 0
+    non_blank_rows: list[tuple[int, list[str]]] = []
+    jagged_rows: list[dict[str, int]] = []
     seen_rows: dict[tuple[str, ...], int] = {}
     duplicate_rows: list[dict[str, int]] = []
 
-    # 检测完全重复行（CSV 数据首行在文件中为第 2 行）
-    for idx, row in enumerate(rows, start=2):
-        signature = tuple((row.get(col) or "").strip() for col in columns)
-        if not any(signature):
+    # 过滤纯空行并检测列数不匹配（锯齿行）与完全重复行（CSV 数据首行在文件中为第 2 行）
+    for line_no, row in enumerate(raw_rows, start=2):
+        if not any(cell.strip() for cell in row):
+            blank_rows_skipped += 1
             continue
+        non_blank_rows.append((line_no, row))
+        if len(row) != expected_cols:
+            jagged_rows.append(
+                {
+                    "row_number": line_no,
+                    "expected_columns": expected_cols,
+                    "actual_columns": len(row),
+                }
+            )
+        signature = tuple(cell.strip() for cell in row)
         if signature in seen_rows:
-            duplicate_rows.append({"row_number": idx, "first_seen_row": seen_rows[signature]})
+            duplicate_rows.append({"row_number": line_no, "first_seen_row": seen_rows[signature]})
         else:
-            seen_rows[signature] = idx
+            seen_rows[signature] = line_no
 
-    # 自动识别样本编号列，方便报告定位
-    resolved_id_col = id_column if (id_column and id_column in columns) else columns[0]
+    total_rows = len(non_blank_rows)
 
     column_reports: list[dict[str, Any]] = []
-    warnings_count = len(duplicate_rows)
+    warnings_count = len(duplicate_rows) + len(duplicate_headers) + len(jagged_rows)
 
-    for col in columns:
+    for col_idx, col in enumerate(columns):
         missing_count = 0
         non_empty_entries: list[tuple[int, str, str]] = []  # (row_num, row_id, raw_val)
         numeric_entries: list[tuple[int, str, float]] = []
         censored_entries: list[dict[str, Any]] = []
         non_numeric_entries: list[dict[str, Any]] = []
 
-        for idx, row in enumerate(rows, start=2):
-            raw = (row.get(col) or "").strip()
-            row_id = (row.get(resolved_id_col) or "").strip() or f"L{idx}"
+        for line_no, row in non_blank_rows:
+            raw = row[col_idx].strip() if col_idx < len(row) else ""
+            row_id_raw = row[resolved_id_idx].strip() if resolved_id_idx < len(row) else ""
+            row_id = row_id_raw or f"L{line_no}"
             if raw == "":
                 missing_count += 1
                 continue
-            non_empty_entries.append((idx, row_id, raw))
+            non_empty_entries.append((line_no, row_id, raw))
             parsed = _try_parse_float(raw)
             if parsed is not None:
-                numeric_entries.append((idx, row_id, parsed))
+                numeric_entries.append((line_no, row_id, parsed))
             elif CENSORED_PATTERN.match(raw):
-                censored_entries.append({"row_number": idx, "id": row_id, "value": raw})
+                censored_entries.append({"row_number": line_no, "id": row_id, "value": raw})
             else:
-                non_numeric_entries.append({"row_number": idx, "id": row_id, "value": raw})
+                non_numeric_entries.append({"row_number": line_no, "id": row_id, "value": raw})
 
         non_empty_count = len(non_empty_entries)
         numeric_share = (len(numeric_entries) / non_empty_count) if non_empty_count else 0.0
@@ -131,7 +182,7 @@ def audit_csv(
             # 检测疑似小数点/数量级误录（跳过样本标识列，避免递增序号误报）
             positive_entries = [(r, rid, v) for r, rid, v in numeric_entries if v > 0]
             magnitude_outliers: list[dict[str, Any]] = []
-            if col != resolved_id_col and len(positive_entries) >= min_positive_samples:
+            if col_idx != resolved_id_idx and len(positive_entries) >= min_positive_samples:
                 pos_median = statistics.median([v for _, _, v in positive_entries])
                 if pos_median > 0:
                     upper = pos_median * ratio_threshold
@@ -156,9 +207,12 @@ def audit_csv(
     return {
         "file": str(csv_path),
         "total_rows": total_rows,
+        "blank_rows_skipped": blank_rows_skipped,
         "total_columns": len(columns),
         "id_column": resolved_id_col,
         "ratio_threshold": ratio_threshold,
+        "duplicate_headers": duplicate_headers,
+        "jagged_rows": jagged_rows,
         "duplicate_rows": duplicate_rows,
         "warnings_count": warnings_count,
         "columns": column_reports,
@@ -167,16 +221,32 @@ def audit_csv(
 
 def render_markdown(report: dict[str, Any]) -> str:
     """将结构化审计结果渲染为简洁的中文 Markdown 报告。"""
+    blank_skipped = report.get("blank_rows_skipped", 0)
+    blank_note = f"（已跳过纯空行 {blank_skipped} 行）" if blank_skipped else ""
     lines: list[str] = [
         f"# 实验数据体检报告：`{Path(report['file']).name}`",
         "",
-        f"- **数据规模**：{report['total_rows']} 行 × {report['total_columns']} 列",
+        f"- **数据规模**：{report['total_rows']} 行 × {report['total_columns']} 列{blank_note}",
         f"- **标识列**：`{report['id_column']}`",
         f"- **数量级预警倍数**：≥ {report['ratio_threshold']}× 或 ≤ 1/{report['ratio_threshold']}× 正数中位数",
         f"- **需核查预警总数**：{report['warnings_count']}",
         "",
-        "## 1. 重复行检查",
+        "## 1. 结构与重复行检查",
     ]
+
+    dup_headers = report.get("duplicate_headers", [])
+    for item in dup_headers:
+        lines.append(
+            f"- [表头重名] 第 {item['column_index']} 列原名 `{item['original_name']}` 重复，审计时已自动区分命名为 `{item['assigned_name']}`。"
+        )
+
+    jagged = report.get("jagged_rows", [])
+    for item in jagged[:8]:
+        lines.append(
+            f"- [列数不匹配] 第 {item['row_number']} 行实有 {item['actual_columns']} 列（表头为 {item['expected_columns']} 列）。"
+        )
+    if len(jagged) > 8:
+        lines.append(f"- [列数不匹配] 其余 {len(jagged) - 8} 行略，共 {len(jagged)} 行列数不匹配。")
 
     duplicates = report["duplicate_rows"]
     if not duplicates:
@@ -279,21 +349,25 @@ def _ensure_utf8_stdio() -> None:
 def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdio()
     args = parse_args(argv)
-    report = audit_csv(
-        csv_path=args.csv_path,
-        ratio_threshold=args.ratio,
-        id_column=args.id_column,
-    )
-    rendered = (
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n"
-        if args.format == "json"
-        else render_markdown(report)
-    )
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(rendered, encoding="utf-8")
-    else:
-        sys.stdout.write(rendered)
+    try:
+        report = audit_csv(
+            csv_path=args.csv_path,
+            ratio_threshold=args.ratio,
+            id_column=args.id_column,
+        )
+        rendered = (
+            json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+            if args.format == "json"
+            else render_markdown(report)
+        )
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(rendered, encoding="utf-8")
+        else:
+            sys.stdout.write(rendered)
+    except (FileNotFoundError, ValueError, UnicodeDecodeError, OSError) as exc:
+        sys.stderr.write(f"[错误] 审计失败：{exc}\n")
+        return 1
     return 0
 
 

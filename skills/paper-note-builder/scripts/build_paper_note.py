@@ -23,6 +23,7 @@ from collections import Counter
 from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 PAPER_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$")
 YEAR_PATTERN = re.compile(r"^(19|20)\d{2}$")
@@ -48,9 +49,32 @@ def validate_paper_id(paper_id: str) -> str:
     return cleaned
 
 
+def _is_strict_int(value: Any) -> bool:
+    """判断值是否为严格整数（排除 bool，因为 bool 是 int 的子类）。"""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _encode_md_link_target(target: str) -> str:
+    """对 Markdown 链接目标中的空格与括号等字符进行转义，避免破坏链接语法。"""
+    if target.startswith(("file://", "http://", "https://")):
+        return target.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+    return quote(target, safe="/:@")
+
+
+def _build_pdf_link_target(pdf_rel_path: str, notes_dir: Path, root: Path) -> str:
+    """计算 PDF 相对笔记目录的链接目标；跨盘符时回退为 file:// URI。"""
+    pdf_abs = (root / pdf_rel_path).resolve()
+    try:
+        raw_target = Path(os.path.relpath(pdf_abs, notes_dir.resolve())).as_posix()
+    except ValueError:
+        raw_target = pdf_abs.as_uri()
+    return _encode_md_link_target(raw_target)
+
+
 def yaml_escape(value: str) -> str:
     """将字符串安全转义为 YAML 双引号标量。"""
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").strip()
+    normalized = re.sub(r"[\r\n\t]+", " ", value).strip()
+    escaped = normalized.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
 
 
@@ -80,7 +104,7 @@ def parse_tags(raw_tags: str) -> list[str]:
     """解析逗号/顿号/分号分隔的标签并去重保序。"""
     if not raw_tags.strip():
         return []
-    parts = re.split(r"[,，;；]+", raw_tags)
+    parts = re.split(r"[,，、;；]+", raw_tags)
     seen: set[str] = set()
     result: list[str] = []
     for part in parts:
@@ -123,6 +147,8 @@ def infer_pdf_from_records(records: list[dict[str, Any]], root: Path) -> str:
 
 def summarize_curated_records(records: list[dict[str, Any]], max_rows: int = 20) -> str:
     """将溯源实验记录聚合为摘要统计与带页码的 Markdown 数据表。"""
+    if not _is_strict_int(max_rows) or max_rows < 1:
+        raise ValueError(f"max_rows 必须为大于等于 1 的整数，收到：{max_rows}")
     if not records:
         return (
             "> 暂无导入的溯源 JSON 记录。精读全文后，请按「体系/变量 | 指标 | 数值与单位 | 条件/龄期 | 页码」补充核心实验数据。\n"
@@ -135,7 +161,7 @@ def summarize_curated_records(records: list[dict[str, Any]], max_rows: int = 20)
             int(r["provenance"]["page_number"])
             for r in records
             if isinstance(r.get("provenance"), dict)
-            and isinstance(r["provenance"].get("page_number"), int)
+            and _is_strict_int(r["provenance"].get("page_number"))
         }
     )
 
@@ -157,7 +183,7 @@ def summarize_curated_records(records: list[dict[str, Any]], max_rows: int = 20)
     for idx, rec in enumerate(display_records, start=1):
         prov = rec.get("provenance") if isinstance(rec.get("provenance"), dict) else {}
         page_num = prov.get("page_number")
-        page_str = f"p.{page_num}" if isinstance(page_num, int) else "-"
+        page_str = f"p.{page_num}" if _is_strict_int(page_num) else "-"
         lines.append(
             "| "
             + " | ".join(
@@ -210,15 +236,15 @@ def render_note_markdown(
     tags_yaml = "[" + ", ".join(yaml_escape(t) for t in tags) + "]" if tags else "[]"
 
     if pdf_rel_path and notes_dir is not None and root is not None:
-        pdf_abs = (root / pdf_rel_path).resolve()
-        link_rel = Path(os.path.relpath(pdf_abs, notes_dir.resolve())).as_posix()
-        pdf_link = f"[{Path(pdf_rel_path).name}]({link_rel})"
+        link_target = _build_pdf_link_target(pdf_rel_path, notes_dir, root)
+        pdf_link = f"[{Path(pdf_rel_path).name}]({link_target})"
     elif pdf_rel_path:
         pdf_link = f"`{pdf_rel_path}`"
     else:
         pdf_link = "待补充"
 
-    doi_display = f"[{doi}](https://doi.org/{doi})" if doi else "待核实"
+    doi_target = quote(doi, safe="/:@._~-") if doi else ""
+    doi_display = f"[{doi}](https://doi.org/{doi_target})" if doi else "待核实"
     data_section = summarize_curated_records(curated_records, max_rows=max_rows)
 
     lines = [
@@ -279,9 +305,89 @@ def render_note_markdown(
     return "\n".join(lines)
 
 
-def parse_note_frontmatter(note_path: Path) -> dict[str, Any]:
-    """轻量解析单篇论文笔记顶部的 YAML frontmatter。"""
-    text = note_path.read_text(encoding="utf-8-sig")
+def _strip_yaml_inline_comment(value: str) -> str:
+    """去除 YAML 值中位于引号之外的行内 `#` 注释。"""
+    in_single = False
+    in_double = False
+    escape = False
+    for idx, ch in enumerate(value):
+        if in_double:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#" and (idx == 0 or value[idx - 1] in (" ", "\t")):
+                return value[:idx].rstrip()
+    return value.rstrip()
+
+
+def _unquote_yaml_scalar(val: str) -> str:
+    """去除成对 YAML 引号并还原常见转义字符。"""
+    if len(val) >= 2 and val[0] == val[-1] == '"':
+        return re.sub(
+            r"\\(.)",
+            lambda m: {'"': '"', "\\": "\\", "n": "\n", "t": "\t"}.get(m.group(1), m.group(0)),
+            val[1:-1],
+        )
+    if len(val) >= 2 and val[0] == val[-1] == "'":
+        return val[1:-1].replace("''", "'")
+    return val
+
+
+def _split_yaml_inline_list(inner: str) -> list[str]:
+    """按引号感知方式拆分 YAML 行内数组元素。"""
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escape = False
+    for ch in inner:
+        if in_double:
+            buf.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+                buf.append(ch)
+            elif ch == "'":
+                in_single = True
+                buf.append(ch)
+            elif ch == ",":
+                tokens.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+    tokens.append("".join(buf))
+
+    items: list[str] = []
+    for token in tokens:
+        cleaned = _unquote_yaml_scalar(token.strip())
+        if cleaned:
+            items.append(cleaned)
+    return items
+
+
+def parse_note_frontmatter_text(text: str) -> dict[str, Any]:
+    """从笔记文本中轻量解析顶部 YAML frontmatter（支持行内注释、行内数组与多行块数组）。"""
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return {}
@@ -295,35 +401,49 @@ def parse_note_frontmatter(note_path: Path) -> dict[str, Any]:
         return {}
 
     fields: dict[str, Any] = {}
+    pending_list_key: str | None = None
     for raw_line in lines[1:end_idx]:
         stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#") or ":" not in raw_line:
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if pending_list_key is not None:
+            list_match = re.match(r"^\s*-(?:\s+(.*))?$", raw_line)
+            if list_match:
+                item_raw = _strip_yaml_inline_comment(list_match.group(1) or "").strip()
+                item_val = _unquote_yaml_scalar(item_raw)
+                if not isinstance(fields.get(pending_list_key), list):
+                    fields[pending_list_key] = []
+                if item_val:
+                    fields[pending_list_key].append(item_val)
+                continue
+            pending_list_key = None
+
+        if ":" not in raw_line:
             continue
         key, val = raw_line.split(":", 1)
         key = key.strip()
-        val = val.strip()
+        val = _strip_yaml_inline_comment(val).strip()
 
-        if val.startswith("[") and val.endswith("]"):
+        if val == "":
+            fields[key] = ""
+            pending_list_key = key
+        elif val.startswith("[") and val.endswith("]"):
             inner = val[1:-1].strip()
-            if not inner:
-                fields[key] = []
-            else:
-                items = []
-                for token in inner.split(","):
-                    cleaned = token.strip()
-                    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
-                        cleaned = cleaned[1:-1]
-                    cleaned = cleaned.replace('\\"', '"').replace("\\\\", "\\")
-                    if cleaned:
-                        items.append(cleaned)
-                fields[key] = items
+            fields[key] = _split_yaml_inline_list(inner) if inner else []
         elif len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            fields[key] = val[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+            fields[key] = _unquote_yaml_scalar(val)
         elif re.match(r"^-?\d+$", val):
             fields[key] = int(val)
         else:
             fields[key] = val
     return fields
+
+
+def parse_note_frontmatter(note_path: Path) -> dict[str, Any]:
+    """轻量解析单篇论文笔记顶部的 YAML frontmatter。"""
+    text = note_path.read_text(encoding="utf-8-sig")
+    return parse_note_frontmatter_text(text)
 
 
 def sync_notes_index(notes_dir: Path, root: Path, today: str | None = None) -> tuple[Path, int]:
@@ -332,22 +452,27 @@ def sync_notes_index(notes_dir: Path, root: Path, today: str | None = None) -> t
     entries: list[dict[str, Any]] = []
 
     for md_file in sorted(notes_dir.glob("*.md"), key=lambda p: p.name.lower()):
-        if md_file.name in IGNORED_NOTE_FILES:
+        if md_file.name in IGNORED_NOTE_FILES or not md_file.is_file():
             continue
-        fm = parse_note_frontmatter(md_file)
+        try:
+            fm = parse_note_frontmatter(md_file)
+        except (UnicodeDecodeError, OSError) as exc:
+            sys.stderr.write(f"[警告] 跳过无法读取的笔记文件 `{md_file.name}`：{exc}\n")
+            continue
+
         year_val = fm.get("year")
-        year_int = year_val if isinstance(year_val, int) else 0
+        year_int = year_val if _is_strict_int(year_val) else 0
         pdf_rel = str(fm.get("pdf_path", "")).strip()
         pdf_cell = "-"
         if pdf_rel:
-            pdf_abs = (root / pdf_rel).resolve()
-            rel_link = Path(os.path.relpath(pdf_abs, notes_dir.resolve())).as_posix()
-            pdf_cell = f"[PDF]({rel_link})"
+            pdf_target = _build_pdf_link_target(pdf_rel, notes_dir, root)
+            pdf_cell = f"[PDF]({pdf_target})"
 
         tags = fm.get("tags")
         tags_str = ", ".join(str(t) for t in tags) if isinstance(tags, list) and tags else "-"
         doi = str(fm.get("doi", "")).strip()
-        doi_cell = f"[{doi}](https://doi.org/{doi})" if doi else "-"
+        doi_target = quote(doi, safe="/:@._~-") if doi else ""
+        doi_cell = f"[{doi}](https://doi.org/{doi_target})" if doi else "-"
         rec_count = fm.get("curated_records", 0)
 
         entries.append(
@@ -361,7 +486,7 @@ def sync_notes_index(notes_dir: Path, root: Path, today: str | None = None) -> t
                 "doi_cell": doi_cell,
                 "pdf_cell": pdf_cell,
                 "status": str(fm.get("status") or "draft"),
-                "curated_records": rec_count if isinstance(rec_count, int) else 0,
+                "curated_records": rec_count if _is_strict_int(rec_count) else 0,
                 "filename": md_file.name,
             }
         )
@@ -387,6 +512,7 @@ def sync_notes_index(notes_dir: Path, root: Path, today: str | None = None) -> t
             ]
         )
         for idx, item in enumerate(entries, start=1):
+            note_link_target = _encode_md_link_target(item["filename"])
             lines.append(
                 "| "
                 + " | ".join(
@@ -398,7 +524,7 @@ def sync_notes_index(notes_dir: Path, root: Path, today: str | None = None) -> t
                         md_cell(item["tags"]),
                         md_cell(item["status"]),
                         str(item["curated_records"]),
-                        f"[笔记]({item['filename']})",
+                        f"[笔记]({note_link_target})",
                         item["pdf_cell"],
                         item["doi_cell"],
                     ]
@@ -414,7 +540,7 @@ def sync_notes_index(notes_dir: Path, root: Path, today: str | None = None) -> t
 def validate_notes_dir(notes_dir: Path, root: Path) -> dict[str, Any]:
     """校验笔记目录下所有精读笔记的元数据完整性、文件命名与 PDF 链接有效性。"""
     results: list[dict[str, Any]] = []
-    if not notes_dir.exists():
+    if not notes_dir.is_dir():
         return {
             "notes_dir": str(notes_dir.resolve()),
             "total_notes": 0,
@@ -429,13 +555,28 @@ def validate_notes_dir(notes_dir: Path, root: Path) -> dict[str, Any]:
     total_warnings = 0
 
     for md_file in sorted(notes_dir.glob("*.md"), key=lambda p: p.name.lower()):
-        if md_file.name in IGNORED_NOTE_FILES:
+        if md_file.name in IGNORED_NOTE_FILES or not md_file.is_file():
             continue
         errors: list[str] = []
         warnings: list[str] = []
 
-        fm = parse_note_frontmatter(md_file)
-        text = md_file.read_text(encoding="utf-8-sig")
+        try:
+            text = md_file.read_text(encoding="utf-8-sig")
+        except (UnicodeDecodeError, OSError) as exc:
+            errors.append(f"无法读取笔记文件（编码非 UTF-8 或读取失败）：{exc}")
+            total_errors += len(errors)
+            results.append(
+                {
+                    "file": md_file.name,
+                    "paper_id": "",
+                    "valid": False,
+                    "errors": errors,
+                    "warnings": warnings,
+                }
+            )
+            continue
+
+        fm = parse_note_frontmatter_text(text)
 
         if not fm:
             errors.append("缺少有效的顶部 YAML frontmatter（--- ... ---）")
@@ -454,7 +595,7 @@ def validate_notes_dir(notes_dir: Path, root: Path) -> dict[str, Any]:
                 errors.append("frontmatter 缺少必填字段 title")
 
             year_val = fm.get("year")
-            if not isinstance(year_val, int) or not YEAR_PATTERN.match(str(year_val)):
+            if not _is_strict_int(year_val) or not YEAR_PATTERN.match(str(year_val)):
                 errors.append(f"year `{year_val}` 不是有效的 4 位年份")
 
             status = str(fm.get("status", "")).strip()
@@ -530,10 +671,15 @@ def render_validation_markdown(report: dict[str, Any]) -> str:
 
 def cmd_scaffold(args: argparse.Namespace, root: Path) -> int:
     paper_id = validate_paper_id(args.paper_id)
+    title = args.title.strip()
+    if not title:
+        raise ValueError("论文标题 --title 不能为空。")
     if not YEAR_PATTERN.match(str(args.year)):
         raise ValueError(f"非法年份 `{args.year}`，应为 4 位年份数字。")
     if args.status not in VALID_STATUSES:
         raise ValueError(f"非法状态 `{args.status}`，允许值：{', '.join(VALID_STATUSES)}")
+    if not _is_strict_int(args.max_rows) or args.max_rows < 1:
+        raise ValueError(f"max_rows 必须为大于等于 1 的整数，收到：{args.max_rows}")
 
     notes_dir = args.output_dir if args.output_dir.is_absolute() else (root / args.output_dir)
     note_path = notes_dir / f"{paper_id}.md"
@@ -554,7 +700,7 @@ def cmd_scaffold(args: argparse.Namespace, root: Path) -> int:
 
     content = render_note_markdown(
         paper_id=paper_id,
-        title=args.title.strip(),
+        title=title,
         authors=args.authors.strip(),
         year=args.year,
         journal=args.journal.strip(),
@@ -676,7 +822,7 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_sync_index(args, root)
         if args.command == "validate":
             return cmd_validate(args, root)
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, FileNotFoundError, UnicodeDecodeError, OSError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"[错误] {exc}\n")
         return 1
     return 0

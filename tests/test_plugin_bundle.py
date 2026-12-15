@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -69,13 +71,27 @@ class TestResearchToolkitBundle(unittest.TestCase):
                 f"{skill_md} 仍残留旧版 .agents/skills/ 脚本路径",
             )
 
-    def test_validate_plugins_passes_on_parent_plugins_dir(self) -> None:
-        plugins = check_workspace.validate_plugins(PLUGIN_ROOT.parent)
-        entry = next((p for p in plugins if p["directory"] == "research-toolkit"), None)
-        self.assertIsNotNone(entry)
-        assert entry is not None
+    def test_validate_plugin_dir_passes_in_isolation_and_when_renamed(self) -> None:
+        entry = check_workspace.validate_plugin_dir(PLUGIN_ROOT)
         self.assertTrue(entry["valid"], f"插件自检未通过: {entry['issues']}")
+        self.assertEqual(entry["name"], "research-toolkit")
         self.assertEqual(len(entry["skills"]), 3)
+
+        # 复制到隔离临时目录并重命名父目录，验证不依赖同级目录或硬编码目录名
+        with tempfile.TemporaryDirectory() as tmp:
+            isolated_plugins_dir = Path(tmp) / "plugins"
+            renamed_clone = isolated_plugins_dir / "custom-fork-dir"
+            shutil.copytree(
+                PLUGIN_ROOT,
+                renamed_clone,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"),
+            )
+            plugins = check_workspace.validate_plugins(isolated_plugins_dir)
+            self.assertEqual(len(plugins), 1)
+            self.assertTrue(plugins[0]["valid"], f"隔离重命名克隆自检未通过: {plugins[0]['issues']}")
+            self.assertEqual(plugins[0]["directory"], "custom-fork-dir")
+            self.assertEqual(plugins[0]["name"], "research-toolkit")
+            self.assertEqual(len(plugins[0]["skills"]), 3)
 
 
 if __name__ == "__main__":

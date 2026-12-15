@@ -41,6 +41,7 @@ EXPECTED_DIRS = (
 )
 
 SKILL_NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+BLOCK_SCALAR_HEADER_PATTERN = re.compile(r"^[>|](?:[+-]?\d*|\d+[+-])$")
 ALLOWED_PLUGIN_FIELDS = frozenset(
     {
         "name",
@@ -62,8 +63,34 @@ SENSITIVE_NAME_PATTERN = re.compile(
 )
 
 
+def _strip_yaml_inline_comment(value: str) -> str:
+    """去除 YAML 值中位于引号之外的行内 `#` 注释。"""
+    in_single = False
+    in_double = False
+    escape = False
+    for idx, ch in enumerate(value):
+        if in_double:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#" and (idx == 0 or value[idx - 1] in (" ", "\t")):
+                return value[:idx].rstrip()
+    return value.rstrip()
+
+
 def parse_skill_frontmatter(skill_md: Path) -> dict[str, str]:
-    """轻量解析 SKILL.md 顶部的 YAML frontmatter（支持单行值与 >- / | 折叠块）。"""
+    """轻量解析 SKILL.md 顶部的 YAML frontmatter（支持单行值、行内注释与多行块标量）。"""
     text = skill_md.read_text(encoding="utf-8-sig")
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
@@ -90,7 +117,9 @@ def parse_skill_frontmatter(skill_md: Path) -> dict[str, str]:
         block_lines = []
 
     for raw_line in lines[1:end_idx]:
-        if current_key is not None and (raw_line.startswith(" ") or raw_line.startswith("\t")):
+        if current_key is not None and (
+            raw_line.startswith(" ") or raw_line.startswith("\t") or raw_line.strip() == ""
+        ):
             block_lines.append(raw_line)
             continue
         if current_key is not None:
@@ -102,8 +131,8 @@ def parse_skill_frontmatter(skill_md: Path) -> dict[str, str]:
             continue
         key, val = raw_line.split(":", 1)
         key = key.strip()
-        val = val.strip()
-        if val in (">", ">-", "|", "|-"):
+        val = _strip_yaml_inline_comment(val).strip()
+        if BLOCK_SCALAR_HEADER_PATTERN.match(val):
             current_key = key
             block_lines = []
         else:
@@ -120,7 +149,7 @@ def parse_skill_frontmatter(skill_md: Path) -> dict[str, str]:
 def validate_skills(skills_root: Path) -> list[dict[str, Any]]:
     """检查 `.agents/skills/` 下每个子目录的 SKILL.md 规范性。"""
     results: list[dict[str, Any]] = []
-    if not skills_root.exists():
+    if not skills_root.is_dir():
         return results
 
     for entry in sorted(skills_root.iterdir(), key=lambda p: p.name):
@@ -131,24 +160,30 @@ def validate_skills(skills_root: Path) -> list[dict[str, Any]]:
         name = ""
         description = ""
 
-        if not skill_md.exists():
+        if not skill_md.is_file():
             issues.append("缺少必填文件 SKILL.md")
         else:
-            fm = parse_skill_frontmatter(skill_md)
-            if not fm:
-                issues.append("SKILL.md 顶部缺少有效的 YAML frontmatter（--- ... ---）")
-            else:
-                name = fm.get("name", "")
-                description = fm.get("description", "")
-                if not name:
-                    issues.append("frontmatter 缺少 name 字段")
+            try:
+                fm = parse_skill_frontmatter(skill_md)
+            except (UnicodeDecodeError, OSError) as exc:
+                issues.append(f"无法读取 SKILL.md（编码非 UTF-8 或读取失败）：{exc}")
+                fm = None
+
+            if fm is not None:
+                if not fm:
+                    issues.append("SKILL.md 顶部缺少有效的 YAML frontmatter（--- ... ---）")
                 else:
-                    if not SKILL_NAME_PATTERN.match(name):
-                        issues.append(f"name `{name}` 不符合小写字母加连字符规范")
-                    if name != entry.name:
-                        issues.append(f"name `{name}` 与目录名 `{entry.name}` 不一致")
-                if not description:
-                    issues.append("frontmatter 缺少 description 字段")
+                    name = fm.get("name", "")
+                    description = fm.get("description", "")
+                    if not name:
+                        issues.append("frontmatter 缺少 name 字段")
+                    else:
+                        if not SKILL_NAME_PATTERN.match(name):
+                            issues.append(f"name `{name}` 不符合小写字母加连字符规范")
+                        if name != entry.name:
+                            issues.append(f"name `{name}` 与目录名 `{entry.name}` 不一致")
+                    if not description:
+                        issues.append("frontmatter 缺少 description 字段")
 
         results.append(
             {
@@ -163,48 +198,48 @@ def validate_skills(skills_root: Path) -> list[dict[str, Any]]:
     return results
 
 
-def validate_plugins(plugins_root: Path) -> list[dict[str, Any]]:
-    """检查 `.agents/plugins/` 下每个插件目录的 plugin.json 与内置 skills 规范性。"""
-    results: list[dict[str, Any]] = []
-    if not plugins_root.exists():
-        return results
+def validate_plugin_dir(
+    plugin_dir: Path,
+    seen_names: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """检查单个插件目录的 plugin.json 与内置 skills 规范性。"""
+    entry = plugin_dir
+    manifest_path = entry / "plugin.json"
+    issues: list[str] = []
+    plugin_name = entry.name
+    version = ""
+    bundled_skills = validate_skills(entry / "skills")
 
-    seen_names: dict[str, str] = {}
-    for entry in sorted(plugins_root.iterdir(), key=lambda p: p.name):
-        if not entry.is_dir() or entry.name.startswith("."):
-            continue
-        manifest_path = entry / "plugin.json"
-        issues: list[str] = []
-        plugin_name = entry.name
-        version = ""
-        bundled_skills = validate_skills(entry / "skills")
+    if not manifest_path.is_file():
+        issues.append("缺少必填文件 plugin.json")
+    else:
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        except json.JSONDecodeError as exc:
+            issues.append(f"plugin.json JSON 语法错误：{exc.msg}（第 {exc.lineno} 行）")
+            manifest = None
+        except (UnicodeDecodeError, OSError) as exc:
+            issues.append(f"无法读取 plugin.json（编码非 UTF-8 或读取失败）：{exc}")
+            manifest = None
 
-        if not manifest_path.is_file():
-            issues.append("缺少必填文件 plugin.json")
-        else:
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-            except json.JSONDecodeError as exc:
-                issues.append(f"plugin.json JSON 语法错误：{exc.msg}（第 {exc.lineno} 行）")
-                manifest = None
+        if manifest is not None:
+            if not isinstance(manifest, dict):
+                issues.append("plugin.json 顶层必须为 JSON 对象")
+            else:
+                unknown_fields = sorted(set(manifest.keys()) - ALLOWED_PLUGIN_FIELDS)
+                if unknown_fields:
+                    issues.append(
+                        f"plugin.json 包含未受支持的顶层字段：{', '.join(unknown_fields)}"
+                    )
 
-            if manifest is not None:
-                if not isinstance(manifest, dict):
-                    issues.append("plugin.json 顶层必须为 JSON 对象")
+                raw_name = manifest.get("name", entry.name)
+                if not isinstance(raw_name, str) or not raw_name.strip():
+                    issues.append("plugin.json 的 name 必须为非空字符串")
                 else:
-                    unknown_fields = sorted(set(manifest.keys()) - ALLOWED_PLUGIN_FIELDS)
-                    if unknown_fields:
-                        issues.append(
-                            f"plugin.json 包含未受支持的顶层字段：{', '.join(unknown_fields)}"
-                        )
-
-                    raw_name = manifest.get("name", entry.name)
-                    if not isinstance(raw_name, str) or not raw_name.strip():
-                        issues.append("plugin.json 的 name 必须为非空字符串")
-                    else:
-                        plugin_name = raw_name.strip()
-                        if not SKILL_NAME_PATTERN.match(plugin_name):
-                            issues.append(f"name `{plugin_name}` 不符合小写字母加连字符规范")
+                    plugin_name = raw_name.strip()
+                    if not SKILL_NAME_PATTERN.match(plugin_name):
+                        issues.append(f"name `{plugin_name}` 不符合小写字母加连字符规范")
+                    if seen_names is not None:
                         if plugin_name in seen_names:
                             issues.append(
                                 f"插件 name `{plugin_name}` 与 `{seen_names[plugin_name]}` 冲突"
@@ -212,52 +247,100 @@ def validate_plugins(plugins_root: Path) -> list[dict[str, Any]]:
                         else:
                             seen_names[plugin_name] = entry.name
 
-                    desc = manifest.get("description", "")
-                    if not isinstance(desc, str) or not desc.strip():
-                        issues.append("plugin.json 缺少非空 description 字段")
+                desc = manifest.get("description", "")
+                if not isinstance(desc, str) or not desc.strip():
+                    issues.append("plugin.json 缺少非空 description 字段")
 
-                    raw_version = manifest.get("version", "")
-                    if isinstance(raw_version, str):
-                        version = raw_version.strip()
+                if "disabled" in manifest and not isinstance(manifest["disabled"], bool):
+                    issues.append("disabled 字段必须为布尔值")
 
-                    logo = manifest.get("logo")
-                    if logo is not None:
-                        if not isinstance(logo, str) or not logo.strip():
-                            issues.append("logo 字段必须为非空相对路径字符串")
+                for str_field in ("version", "displayName", "homepage"):
+                    if str_field in manifest:
+                        val = manifest[str_field]
+                        if not isinstance(val, str):
+                            issues.append(f"{str_field} 字段必须为字符串")
+                        elif str_field == "version":
+                            version = val.strip()
+
+                if "author" in manifest:
+                    author = manifest["author"]
+                    if isinstance(author, str):
+                        pass
+                    elif isinstance(author, dict):
+                        if not isinstance(author.get("name"), str) or not author["name"].strip():
+                            issues.append("author 对象必须包含非空字符串字段 name")
+                    else:
+                        issues.append("author 字段必须为字符串或包含 name 字段的对象")
+
+                if "repository" in manifest:
+                    repo = manifest["repository"]
+                    if isinstance(repo, str):
+                        pass
+                    elif isinstance(repo, dict):
+                        if not isinstance(repo.get("url"), str) or not repo["url"].strip():
+                            issues.append("repository 对象必须包含非空字符串字段 url")
+                    else:
+                        issues.append("repository 字段必须为字符串或包含 url 字段的对象")
+
+                logo = manifest.get("logo")
+                if logo is not None:
+                    if not isinstance(logo, str) or not logo.strip():
+                        issues.append("logo 字段必须为非空相对路径字符串")
+                    else:
+                        logo_clean = logo.strip()
+                        logo_path = Path(logo_clean)
+                        if logo_path.is_absolute() or "://" in logo_clean:
+                            issues.append(
+                                f"logo `{logo_clean}` 必须为插件内相对路径，不能使用 URL 或绝对路径"
+                            )
                         else:
-                            logo_path = Path(logo)
-                            if logo_path.is_absolute() or "://" in logo:
-                                issues.append(f"logo `{logo}` 必须为插件内相对路径，不能使用 URL 或绝对路径")
+                            resolved_entry = entry.resolve()
+                            resolved_logo = (entry / logo_path).resolve()
+                            if not resolved_logo.is_relative_to(resolved_entry):
+                                issues.append(
+                                    f"logo `{logo_clean}` 指向插件目录之外，禁止路径穿越"
+                                )
                             elif logo_path.suffix.lower() not in ALLOWED_LOGO_SUFFIXES:
-                                issues.append(f"logo `{logo}` 后缀不受支持")
-                            elif not (entry / logo_path).is_file():
-                                issues.append(f"logo 指向的文件不存在：`{logo}`")
+                                issues.append(f"logo `{logo_clean}` 后缀不受支持")
+                            elif not resolved_logo.is_file():
+                                issues.append(f"logo 指向的文件不存在：`{logo_clean}`")
 
-                    prompts = manifest.get("suggestedPrompts")
-                    if prompts is not None:
-                        if not isinstance(prompts, list) or not all(
-                            isinstance(item, str) and item.strip() for item in prompts
-                        ):
-                            issues.append("suggestedPrompts 必须为非空字符串数组")
-                        elif len(prompts) > 3:
-                            issues.append("suggestedPrompts 最多支持 3 条")
+                prompts = manifest.get("suggestedPrompts")
+                if prompts is not None:
+                    if not isinstance(prompts, list) or not all(
+                        isinstance(item, str) and item.strip() for item in prompts
+                    ):
+                        issues.append("suggestedPrompts 必须为非空字符串数组")
+                    elif len(prompts) > 3:
+                        issues.append("suggestedPrompts 最多支持 3 条")
 
-        invalid_bundled = [s for s in bundled_skills if not s["valid"]]
-        for bad_skill in invalid_bundled:
-            issues.append(f"内置 skill `{bad_skill['directory']}` 校验未通过：{'；'.join(bad_skill['issues'])}")
+    invalid_bundled = [s for s in bundled_skills if not s["valid"]]
+    for bad_skill in invalid_bundled:
+        issues.append(f"内置 skill `{bad_skill['directory']}` 校验未通过：{'；'.join(bad_skill['issues'])}")
 
-        results.append(
-            {
-                "directory": entry.name,
-                "name": plugin_name,
-                "version": version,
-                "skills": bundled_skills,
-                "has_rules": (entry / "rules").is_dir(),
-                "has_mcp": (entry / "mcp_config.json").is_file(),
-                "valid": len(issues) == 0,
-                "issues": issues,
-            }
-        )
+    return {
+        "directory": entry.name,
+        "name": plugin_name,
+        "version": version,
+        "skills": bundled_skills,
+        "has_rules": (entry / "rules").is_dir(),
+        "has_mcp": (entry / "mcp_config.json").is_file(),
+        "valid": len(issues) == 0,
+        "issues": issues,
+    }
+
+
+def validate_plugins(plugins_root: Path) -> list[dict[str, Any]]:
+    """检查 `.agents/plugins/` 下每个插件目录的 plugin.json 与内置 skills 规范性。"""
+    results: list[dict[str, Any]] = []
+    if not plugins_root.is_dir():
+        return results
+
+    seen_names: dict[str, str] = {}
+    for entry in sorted(plugins_root.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        results.append(validate_plugin_dir(entry, seen_names=seen_names))
     return results
 
 
@@ -300,7 +383,7 @@ def inspect_git_status(root: Path) -> dict[str, Any]:
 
     try:
         proc = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"],
+            ["git", "status", "--porcelain=v1", "-z", "-uall"],
             cwd=root,
             capture_output=True,
             text=True,
@@ -330,14 +413,19 @@ def inspect_git_status(root: Path) -> dict[str, Any]:
     risk_items: list[dict[str, str]] = []
     total = 0
 
-    for line in proc.stdout.splitlines():
-        if len(line) < 4:
+    tokens = proc.stdout.split("\0")
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if not entry or len(entry) < 4:
             continue
-        status_code = line[:2]
-        raw_path = line[3:].strip()
-        if " -> " in raw_path:
-            raw_path = raw_path.split(" -> ", 1)[1].strip()
-        rel_path = raw_path.strip('"')
+        status_code = entry[:2]
+        rel_path = entry[3:]
+        if status_code[0] in ("R", "C") or status_code[1] in ("R", "C"):
+            # -z 模式下重命名/复制条目后紧跟 NUL 分隔的原路径，必须消费跳过
+            if idx < len(tokens):
+                idx += 1
         category = categorize_path(rel_path)
         by_category.setdefault(category, []).append({"status": status_code, "path": rel_path})
         total += 1
@@ -361,6 +449,8 @@ def inspect_git_status(root: Path) -> dict[str, Any]:
 def check_workspace(root: Path) -> dict[str, Any]:
     """执行完整工作区只读体检并返回结构化字典。"""
     resolved_root = root.resolve()
+    if not resolved_root.is_dir():
+        raise FileNotFoundError(f"指定的工作区根目录不存在或不是目录：{resolved_root}")
     missing_files = [rel for rel in REQUIRED_FILES if not (resolved_root / rel).is_file()]
     missing_dirs = [rel for rel in EXPECTED_DIRS if not (resolved_root / rel).is_dir()]
     skills = validate_skills(resolved_root / ".agents" / "skills")
@@ -505,7 +595,11 @@ def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdio()
     args = parse_args(argv)
     root = args.root if args.root is not None else detect_default_root()
-    report = check_workspace(root)
+    try:
+        report = check_workspace(root)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        sys.stderr.write(f"[错误] 工作区体检失败：{exc}\n")
+        return 1
     rendered = (
         json.dumps(report, ensure_ascii=False, indent=2) + "\n"
         if args.format == "json"
